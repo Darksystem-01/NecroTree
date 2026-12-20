@@ -457,8 +457,11 @@ def bloodhound_upload(file_path: Path, base_url: str, username: str, password: s
     """Upload ZIP/JSON to a BloodHound CE instance using the documented API flow."""
     import ssl
     base_url = base_url.rstrip("/")
-    if not base_url.startswith(("http://127.0.0.1", "http://localhost", "https://")):
-        print("[!] Eslatma: BloodHound login ma’lumoti tarmoq orqali yuboriladi. HTTPS yoki localhost ishlating.")
+    parsed = urlsplit(base_url)
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    if parsed.hostname not in local_hosts and parsed.scheme != "https":
+        print("[!] Remote BloodHound CE uchun HTTPS kerak; login ma’lumoti plain HTTP orqali yuborilmadi.")
+        return False
     payload = json.dumps({"login_method": "secret", "username": username,
                           "secret": password}).encode()
     context = None if verify_tls else ssl._create_unverified_context()
