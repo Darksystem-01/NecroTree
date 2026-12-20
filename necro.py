@@ -239,25 +239,25 @@ LDAP_QUERIES = {
 
 
 def ldap_inventory(target: str, domain: str, outdir: Path, label: str,
-                   auth_args: list[str]) -> set[str]:
+                   auth_args: list[str], ldap_scheme: str = "ldap") -> set[str]:
     """Collect common directory objects and policy metadata through LDAP."""
     base = "DC=" + ",DC=".join(domain.split("."))
     users: set[str] = set()
     for name, (ldap_filter, attrs) in LDAP_QUERIES.items():
         _, data = run_capture(f"ldap-{label}-{name}",
-            ["ldapsearch", "-LLL", *auth_args, "-H", f"ldap://{target}", "-b", base,
+            ["ldapsearch", "-LLL", *auth_args, "-H", f"{ldap_scheme}://{target}", "-b", base,
              ldap_filter, *attrs], outdir, 180)
         if name == "users":
             users.update(re.findall(r"(?im)^sAMAccountName:\s*([^\s]+)", data))
     # The domain object contains useful policy and identity fields.
     run_capture(f"ldap-{label}-domain-policy", ["ldapsearch", "-LLL", *auth_args,
-        "-H", f"ldap://{target}", "-b", base, "-s", "base",
+        "-H", f"{ldap_scheme}://{target}", "-b", base, "-s", "base",
         "(objectClass=domain)", "distinguishedName", "objectSid", "minPwdLength",
         "maxPwdAge", "minPwdAge", "lockoutThreshold", "lockoutDuration",
         "lockOutObservationWindow", "pwdProperties", "ms-DS-MachineAccountQuota"], outdir, 120)
     # Query the AD configuration partition for published PKI/CA objects as a companion to Certipy.
     _, rootdse = run_capture(f"ldap-{label}-configuration-rootdse", ["ldapsearch", "-LLL", *auth_args,
-        "-H", f"ldap://{target}", "-s", "base", "-b", "", "configurationNamingContext"], outdir, 45)
+        "-H", f"{ldap_scheme}://{target}", "-s", "base", "-b", "", "configurationNamingContext"], outdir, 45)
     config_match = re.search(r"(?im)^configurationNamingContext:\s*(.+)$", rootdse)
     if config_match:
         config_dn = config_match.group(1).strip()
@@ -266,20 +266,21 @@ def ldap_inventory(target: str, domain: str, outdir: Path, label: str,
             ("pki-templates", "(objectClass=pKICertificateTemplate)", ["cn", "displayName", "msPKI-Certificate-Name-Flag", "msPKI-Enrollment-Flag", "pKIExtendedKeyUsage"]),
         ):
             run_capture(f"ldap-{label}-{name}", ["ldapsearch", "-LLL", *auth_args,
-                "-H", f"ldap://{target}", "-b", f"CN=Public Key Services,CN=Services,{config_dn}",
+                "-H", f"{ldap_scheme}://{target}", "-b", f"CN=Public Key Services,CN=Services,{config_dn}",
                 ldap_filter, *attrs], outdir, 120)
     return users
 
 
-def anonymous_enum(target: str, outdir: Path, domain: str | None) -> list[str]:
+def anonymous_enum(target: str, outdir: Path, domain: str | None,
+                   ldap_scheme: str = "ldap") -> list[str]:
     users: set[str] = set()
-    ldap_url = f"ldap://{target}"
+    ldap_url = f"{ldap_scheme}://{target}"
     _, rootdse = run_capture("ldap-anonymous-rootdse", ["ldapsearch", "-LLL", "-x", "-H", ldap_url,
         "-s", "base", "-b", "", "defaultNamingContext", "namingContexts", "dnsHostName"], outdir, 50)
     base_match = re.search(r"(?im)^defaultNamingContext:\s*(.+)$", rootdse)
     base = base_match.group(1).strip() if base_match else ("DC=" + ",DC=".join(domain.split(".")) if domain else "")
     if base:
-        users.update(ldap_inventory(target, domain or base, outdir, "anonymous", ["-x"]))
+        users.update(ldap_inventory(target, domain or base, outdir, "anonymous", ["-x"], ldap_scheme))
     run_capture("smb-anonymous-shares", ["smbclient", "-N", "-L", f"//{target}"], outdir, 60)
     run_capture("smbmap-anonymous", ["smbmap", "-H", target, "-u", "", "-p", "",
                 "--no-color", "--no-update", "-q"], outdir, 90)
@@ -299,7 +300,7 @@ def anonymous_enum(target: str, outdir: Path, domain: str | None) -> list[str]:
 
 
 def credential_enum(target: str, domain: str, username: str, password: str,
-                    outdir: Path, users: set[str]) -> None:
+                    outdir: Path, users: set[str], ldap_scheme: str = "ldap") -> None:
     bind_user = username if "@" in username or "\\" in username else f"{username}@{domain}"
     with tempfile.TemporaryDirectory(prefix="necrotree-auth-") as temp:
         auth = Path(temp) / "samba.auth"
@@ -309,7 +310,7 @@ def credential_enum(target: str, domain: str, username: str, password: str,
         pwfile.write_text(password, encoding="utf-8")
         pwfile.chmod(0o600)
         users.update(ldap_inventory(target, domain, outdir, "auth",
-                                    ["-x", "-D", bind_user, "-y", str(pwfile)]))
+                                    ["-x", "-D", bind_user, "-y", str(pwfile)], ldap_scheme))
         run_capture("smb-auth-shares", ["smbclient", "-A", str(auth), "-L", f"//{target}"], outdir, 90)
         run_capture("rpc-auth-domain-enum", ["rpcclient", "-A", str(auth), target, "-c",
             "querydominfo;getdompwinfo;enumdomusers;enumdomgroups"], outdir, 120)
@@ -552,11 +553,12 @@ def command_run(ns: argparse.Namespace) -> int:
     found_ports = tcp_scan(target, outdir, ns.udp)
     print(f"\n[+] Ochilgan TCP portlar: {', '.join(map(str, found_ports)) or 'topilmadi / scan muvaffaqiyatsiz'}")
     service_enum(target, ns.domain, found_ports, outdir)
-    users = set(anonymous_enum(target, outdir, ns.domain))
+    ldap_scheme = "ldaps" if 636 in found_ports and 389 not in found_ports else "ldap"
+    users = set(anonymous_enum(target, outdir, ns.domain, ldap_scheme))
     archive: Path | None = None
     if ns.username:
         password = getpass.getpass("AD hisob paroli (bu faylga saqlanmaydi): ")
-        credential_enum(target, ns.domain, ns.username, password, outdir, users)
+        credential_enum(target, ns.domain, ns.username, password, outdir, users, ldap_scheme)
         users = kerberos_user_enum(target, ns.domain, users, outdir)
         if ns.roast:
             asrep_audit(target, ns.domain, users, outdir)
