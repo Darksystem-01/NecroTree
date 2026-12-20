@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+"""NecroTree: scoped Active Directory lab enumeration orchestrator.
+
+The program coordinates existing, locally installed tools. It does not implement
+credential attacks itself. Passwords are never written to run reports; helper
+files are mode 0600 and removed as soon as their subprocess exits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterable
+
+
+ROOT = Path(__file__).resolve().parent
+RUNS = ROOT / "runs"
+BH_CLI = Path.home() / "Downloads/AD-Tools/BloodHoundCE/bloodhound-cli"
+BH_PY = shutil.which("bloodhound-python") or str(Path.home() / ".local/bin/bloodhound-python")
+GETNP = shutil.which("GetNPUsers.py") or shutil.which("impacket-GetNPUsers") or str(Path.home() / "tools/impacket-GetNPUsers")
+GETSPN = shutil.which("GetUserSPNs.py") or shutil.which("impacket-GetUserSPNs") or str(Path.home() / "tools/impacket-GetUserSPNs")
+
+# 34 TCP ports that commonly expose AD/DC and adjacent Windows infrastructure.
+TCP_PORTS = [
+    21, 22, 25, 53, 80, 88, 110, 111, 135, 139, 143, 389, 443, 445, 464,
+    587, 593, 636, 993, 995, 1433, 1521, 2049, 3268, 3269, 3306, 3389,
+    5432, 5985, 5986, 8080, 8443, 9389, 47001,
+]
+UDP_PORTS = [53, 67, 68, 88, 123, 137, 138, 389, 464, 500, 5353, 5355]
+
+
+def safe_name(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-")[:100] or "target"
+
+
+def validate_target(value: str) -> str:
+    value = value.strip()
+    if not value or any(ch in value for ch in "/\\\n\r\t "):
+        raise ValueError("Target bitta IP yoki hostname bo‘lishi kerak (CIDR/range qabul qilinmaydi).")
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        if not re.fullmatch(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", value):
+            raise ValueError("Target IP yoki DNS hostname formatida emas.")
+    return value
+
+
+def make_run(target: str) -> Path:
+    RUNS.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = RUNS / f"{stamp}_{safe_name(target)}"
+    path.mkdir(mode=0o700)
+    return path
+
+
+def tool_exists(name: str) -> bool:
+    return bool(shutil.which(name))
+
+
+def write_text(path: Path, data: str) -> None:
+    path.write_text(data, encoding="utf-8", errors="replace")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def secure_tree(root: Path) -> None:
+    """Apply private permissions to every collected file, including tool outputs."""
+    for path in root.rglob("*"):
+        try:
+            path.chmod(0o700 if path.is_dir() else 0o600)
+        except OSError:
+            pass
+    try:
+        root.chmod(0o700)
+    except OSError:
+        pass
+
+
+def run_capture(label: str, argv: list[str], outdir: Path, timeout: int = 180,
+                stdin: str | None = None, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """Run a non-interactive tool, preserve full output, and avoid shell parsing."""
+    safe = [str(x) for x in argv]
+    print(f"\n[+] {label}")
+    print("    " + " ".join(safe))
+    try:
+        cp = subprocess.run(safe, input=stdin, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=timeout, env=env,
+                            check=False)
+        result = cp.stdout or ""
+        write_text(outdir / f"{safe_name(label)}.txt", result)
+        lines = result.splitlines()
+        for line in lines[:35]:
+            print("    " + line)
+        if len(lines) > 35:
+            print(f"    … ({len(lines)-35} qator qolgan faylda)")
+        if cp.returncode:
+            print(f"    [!] exit={cp.returncode}; to‘liq natija faylda")
+        return cp.returncode, result
+    except FileNotFoundError:
+        msg = f"[SKIP] tool topilmadi: {safe[0]}\n"
+        write_text(outdir / f"{safe_name(label)}.txt", msg)
+        print("    " + msg.strip())
+        return 127, msg
+    except subprocess.TimeoutExpired as exc:
+        result = (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes)
+                  else exc.stdout or "") + f"\n[TIMEOUT after {timeout}s]\n"
+        write_text(outdir / f"{safe_name(label)}.txt", result)
+        print(f"    [!] {timeout}s timeout; qisman natija saqlandi")
+        return 124, result
+
+
+def run_interactive(label: str, argv: list[str], outdir: Path) -> int:
+    """Run an interactive tool with the user's terminal attached."""
+    print(f"\n[+] {label}\n    " + " ".join(argv))
+    print("    Interaktiv chiqish terminalda ko‘rinadi; maxfiy ma’lumot jurnalga yozilmaydi.")
+    try:
+        return subprocess.run(argv, check=False).returncode
+    except FileNotFoundError:
+        print(f"[!] Tool topilmadi: {argv[0]}")
+        return 127
+
+
+def confirm_scope(target: str) -> None:
+    print(f"Nishon: {target}")
+    print("Faqat o‘zingizga tegishli yoki yozma ruxsat berilgan HTB/CTF/lab tizimida davom eting.")
+    if input("Ruxsat borligini tasdiqlaysizmi? [y/N] ").strip().lower() not in {"y", "yes", "ha"}:
+        raise SystemExit("To‘xtatildi: ruxsat tasdiqlanmadi.")
+
+
+def tcp_scan(target: str, outdir: Path, udp: bool = False) -> list[int]:
+    ports = ",".join(map(str, TCP_PORTS))
+    rc, output = run_capture("nmap-tcp", ["nmap", "-Pn", "-sT", "-sV", "-sC", "--open",
+        "-T4", "--reason", "-p", ports, "-oN", str(outdir / "nmap-tcp.nmap"), target],
+        outdir, timeout=1200)
+    if rc == 127:
+        return []
+    found: list[int] = []
+    for m in re.finditer(r"(?m)^(\d+)/tcp\s+open\b", output):
+        found.append(int(m.group(1)))
+    if udp:
+        run_capture("nmap-udp", ["nmap", "-Pn", "-sU", "--open", "-T3", "--reason",
+            "-p", ",".join(map(str, UDP_PORTS)), "-oN", str(outdir / "nmap-udp.nmap"), target],
+            outdir, timeout=1800)
+    return found
+
+
+def service_enum(target: str, domain: str | None, ports: list[int], outdir: Path) -> None:
+    """Add lightweight, anonymous protocol metadata probes for detected services."""
+    if domain and 53 in ports and shutil.which("dig"):
+        for name, kind in ((domain, "SOA"), (f"_ldap._tcp.dc._msdcs.{domain}", "SRV"),
+                           (f"_kerberos._tcp.{domain}", "SRV")):
+            run_capture(f"dns-{kind.lower()}-{safe_name(name)}",
+                        ["dig", f"@{target}", "+time=2", "+tries=1", "+noall", "+answer", name, kind],
+                        outdir, 12)
+    if 53 in ports and shutil.which("dig"):
+        run_capture("dns-reverse", ["dig", f"@{target}", "+time=2", "+tries=1", "+noall", "+answer",
+                    "-x", target], outdir, 12)
+
+    web_ports = {80: "http", 443: "https", 8080: "http", 8443: "https",
+                 5985: "http", 5986: "https", 47001: "http"}
+    if shutil.which("curl"):
+        for port in sorted(set(ports) & web_ports.keys()):
+            scheme = web_ports[port]
+            path = "/wsman" if port in {5985, 5986, 47001} else "/"
+            run_capture(f"http-{port}", ["curl", "-ksS", "-D", "-", "-o", "/dev/null",
+                        "--max-time", "8", f"{scheme}://{target}:{port}{path}"], outdir, 12)
+    if shutil.which("openssl"):
+        for port in sorted(set(ports) & {443, 636, 993, 995, 3269, 5986, 8443}):
+            run_capture(f"tls-{port}", ["timeout", "10", "openssl", "s_client", "-connect",
+                        f"{target}:{port}", "-servername", target, "-brief"], outdir, 14,
+                        stdin="")
+
+
+LDAP_QUERIES = {
+    "users": ("(&(objectCategory=person)(objectClass=user))",
+              ["sAMAccountName", "userPrincipalName", "displayName", "description", "info",
+               "servicePrincipalName", "userAccountControl", "pwdLastSet", "lastLogonTimestamp",
+               "adminCount", "memberOf", "whenCreated", "objectSid"]),
+    "groups": ("(objectCategory=group)",
+               ["cn", "sAMAccountName", "description", "member", "memberOf", "adminCount", "objectSid"]),
+    "computers": ("(objectCategory=computer)",
+                  ["cn", "dNSHostName", "operatingSystem", "operatingSystemVersion",
+                   "servicePrincipalName", "userAccountControl", "lastLogonTimestamp", "memberOf"]),
+    "gpos": ("(objectClass=groupPolicyContainer)",
+             ["displayName", "name", "gPCFileSysPath", "gPCFunctionalityVersion", "flags", "whenChanged"]),
+    "trusts": ("(objectClass=trustedDomain)",
+               ["trustPartner", "trustDirection", "trustType", "trustAttributes", "flatName"]),
+    "ous": ("(objectCategory=organizationalUnit)", ["ou", "name", "description", "gPLink"]),
+}
+
+
+def ldap_inventory(target: str, domain: str, outdir: Path, label: str,
+                   auth_args: list[str]) -> set[str]:
+    """Collect common directory objects and policy metadata through LDAP."""
+    base = "DC=" + ",DC=".join(domain.split("."))
+    users: set[str] = set()
+    for name, (ldap_filter, attrs) in LDAP_QUERIES.items():
+        _, data = run_capture(f"ldap-{label}-{name}",
+            ["ldapsearch", "-LLL", *auth_args, "-H", f"ldap://{target}", "-b", base,
+             ldap_filter, *attrs], outdir, 180)
+        if name == "users":
+            users.update(re.findall(r"(?im)^sAMAccountName:\s*([^\s]+)", data))
+    # The domain object contains useful policy and identity fields.
+    run_capture(f"ldap-{label}-domain-policy", ["ldapsearch", "-LLL", *auth_args,
+        "-H", f"ldap://{target}", "-b", base, "-s", "base",
+        "(objectClass=domain)", "distinguishedName", "objectSid", "minPwdLength",
+        "maxPwdAge", "minPwdAge", "lockoutThreshold", "lockoutDuration",
+        "lockOutObservationWindow", "pwdProperties", "ms-DS-MachineAccountQuota"], outdir, 120)
+    # Query the AD configuration partition for published PKI/CA objects as a companion to Certipy.
+    _, rootdse = run_capture(f"ldap-{label}-configuration-rootdse", ["ldapsearch", "-LLL", *auth_args,
+        "-H", f"ldap://{target}", "-s", "base", "-b", "", "configurationNamingContext"], outdir, 45)
+    config_match = re.search(r"(?im)^configurationNamingContext:\s*(.+)$", rootdse)
+    if config_match:
+        config_dn = config_match.group(1).strip()
+        for name, ldap_filter, attrs in (
+            ("pki-cas", "(objectClass=pKIEnrollmentService)", ["cn", "dNSHostName", "certificateTemplates", "flags"]),
+            ("pki-templates", "(objectClass=pKICertificateTemplate)", ["cn", "displayName", "msPKI-Certificate-Name-Flag", "msPKI-Enrollment-Flag", "pKIExtendedKeyUsage"]),
+        ):
+            run_capture(f"ldap-{label}-{name}", ["ldapsearch", "-LLL", *auth_args,
+                "-H", f"ldap://{target}", "-b", f"CN=Public Key Services,CN=Services,{config_dn}",
+                ldap_filter, *attrs], outdir, 120)
+    return users
+
+
+def anonymous_enum(target: str, outdir: Path, domain: str | None) -> list[str]:
+    users: set[str] = set()
+    ldap_url = f"ldap://{target}"
+    _, rootdse = run_capture("ldap-anonymous-rootdse", ["ldapsearch", "-LLL", "-x", "-H", ldap_url,
+        "-s", "base", "-b", "", "defaultNamingContext", "namingContexts", "dnsHostName"], outdir, 50)
+    base_match = re.search(r"(?im)^defaultNamingContext:\s*(.+)$", rootdse)
+    base = base_match.group(1).strip() if base_match else ("DC=" + ",DC=".join(domain.split(".")) if domain else "")
+    if base:
+        users.update(ldap_inventory(target, domain or base, outdir, "anonymous", ["-x"]))
+    run_capture("smb-anonymous-shares", ["smbclient", "-N", "-L", f"//{target}"], outdir, 60)
+    run_capture("smbmap-anonymous", ["smbmap", "-H", target, "-u", "", "-p", "",
+                "--no-color", "--no-update", "-q"], outdir, 90)
+    _, rpc = run_capture("rpc-anonymous", ["rpcclient", "-U", "", "-N", target, "-c",
+        "querydominfo;getdompwinfo;enumdomusers;enumdomgroups"], outdir, 90)
+    users.update(re.findall(r"(?im)\buser:\[([^\]]+)\]", rpc))
+    users.update(re.findall(r"(?im)\buser:\s*([^\s\[]+)", rpc))
+    run_capture("enum4linux-ng-anonymous", ["enum4linux-ng", "-A", "-oA",
+        str(outdir / "enum4linux-anonymous"), target], outdir, 240)
+    userfile = outdir / "users.txt"
+    write_text(userfile, "\n".join(sorted(users, key=str.casefold)) + ("\n" if users else ""))
+    print(f"[+] Anonim usulda topilgan username: {len(users)}")
+    return sorted(users, key=str.casefold)
+
+
+def credential_enum(target: str, domain: str, username: str, password: str,
+                    outdir: Path, users: set[str]) -> None:
+    bind_user = username if "@" in username or "\\" in username else f"{username}@{domain}"
+    with tempfile.TemporaryDirectory(prefix="necrotree-auth-") as temp:
+        auth = Path(temp) / "samba.auth"
+        auth.write_text(f"username = {username}\npassword = {password}\ndomain = {domain}\n", encoding="utf-8")
+        auth.chmod(0o600)
+        pwfile = Path(temp) / "ldap.password"
+        pwfile.write_text(password, encoding="utf-8")
+        pwfile.chmod(0o600)
+        users.update(ldap_inventory(target, domain, outdir, "auth",
+                                    ["-x", "-D", bind_user, "-y", str(pwfile)]))
+        run_capture("smb-auth-shares", ["smbclient", "-A", str(auth), "-L", f"//{target}"], outdir, 90)
+        run_capture("rpc-auth-domain-enum", ["rpcclient", "-A", str(auth), target, "-c",
+            "querydominfo;getdompwinfo;enumdomusers;enumdomgroups"], outdir, 120)
+
+    run_capture("smbmap-auth-recursive", ["smbmap", "-H", target, "-u", username, "-d", domain,
+        "--prompt", "--no-color", "--no-update", "-r"], outdir, 300)
+    print("    Eslatma: SMBMap parolni terminalda alohida so‘raydi; run fayllarida saqlamaydi.")
+    userfile = outdir / "users.txt"
+    write_text(userfile, "\n".join(sorted(users, key=str.casefold)) + ("\n" if users else ""))
+
+
+def asrep_audit(target: str, domain: str, users: Iterable[str], outdir: Path) -> Path | None:
+    userfile = outdir / "users.txt"
+    user_list = list(users)
+    if not user_list:
+        print("[!] AS-REP: username list topilmadi; tekshiruv o‘tkazilmadi.")
+        return None
+    output = outdir / "asrep-hashes.txt"
+    argv = [GETNP, f"{domain}/", "-dc-ip", target, "-usersfile", str(userfile),
+            "-request", "-format", "hashcat", "-outputfile", str(output)]
+    rc, text = run_capture("kerberos-asrep-audit", argv, outdir, 240)
+    if output.exists():
+        output.chmod(0o600)
+        print(f"[+] AS-REP natija: {output} ({output.stat().st_size} bayt)")
+        return output
+    if "does not require preauth" in text.lower() or "hash" in text.lower():
+        write_text(output, text)
+        return output
+    if rc not in (0, 1):
+        print("[!] AS-REP utilitasi ishlamadi; yuqoridagi logni tekshiring.")
+    else:
+        print("[+] AS-REP: yuborilgan username’larda pre-auth zaifligi aniqlanmadi.")
+    return None
+
+
+def kerberos_user_enum(target: str, domain: str, users: set[str], outdir: Path) -> set[str]:
+    """Validate discovered account names using Kerberos AS-REQ responses."""
+    userfile = outdir / "users.txt"
+    if not users or not shutil.which("kerbrute"):
+        return users
+    write_text(userfile, "\n".join(sorted(users, key=str.casefold)) + "\n")
+    _, output = run_capture("kerberos-user-enum", ["kerbrute", "userenum", "--safe", "--dc", target,
+        "-d", domain, "-t", "4", "-o", str(outdir / "kerbrute-valid-users.txt"), str(userfile)], outdir, 300)
+    valid = set(re.findall(r"(?im)VALID USERNAME:\s*([^\s@]+)(?:@[^\s]+)?", output))
+    if valid:
+        users.update(valid)
+        print(f"[+] Kerberos valid username: {len(valid)}")
+    return users
+
+
+def adcs_audit(target: str, domain: str, username: str, password: str,
+               ports: list[int], dc_host: str | None, outdir: Path) -> None:
+    """Run Certipy find with a stdin-fed password so it never appears in argv/logs."""
+    if not shutil.which("certipy") or not ({389, 636} & set(ports)):
+        return
+    cert_user = username
+    if "\\" in cert_user:
+        cert_user = cert_user.rsplit("\\", 1)[-1]
+    if "@" not in cert_user:
+        cert_user = f"{cert_user}@{domain}"
+    code = ("import sys; from certipy.entry import main; a=sys.argv[1:]; "
+            "secret=sys.stdin.readline().rstrip('\\n'); "
+            "a[a.index('__NECROTREE_SECRET__')]=secret; "
+            "sys.argv=['certipy','find',*a]; main()")
+    argv = ["/usr/bin/python3", "-c", code, "-u", cert_user, "-p", "__NECROTREE_SECRET__",
+            "-dc-ip", target, "-stdout", "-text"]
+    if 636 not in ports:
+        argv.extend(["-ldap-scheme", "ldap"])
+    if dc_host:
+        argv.extend(["-dc-host", dc_host])
+    print("\n[+] AD CS/Certipy find (parol stdin orqali, process argumentiga emas)")
+    try:
+        cp = subprocess.run(argv, input=password + "\n", text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=600, check=False)
+        output = cp.stdout or ""
+        write_text(outdir / "adcs-certipy-find.txt", output)
+        for line in output.splitlines()[:45]:
+            print("    " + line)
+        if cp.returncode:
+            print(f"    [!] Certipy exit={cp.returncode}; to‘liq natija adcs-certipy-find.txt’da")
+    except subprocess.TimeoutExpired:
+        print("[!] Certipy 10 daqiqada tugamadi; qisman natijani tekshiring.")
+    except Exception as exc:
+        print(f"[!] Certipy xatosi: {exc}")
+
+
+def kerberoast_audit(target: str, domain: str, username: str, outdir: Path) -> None:
+    # Impacket prompts on the controlling terminal; no password is placed in argv.
+    prefix = outdir / "kerberoast"
+    target_arg = f"{domain}/{username}@{target}"
+    run_interactive("Kerberoast SPN audit (parol terminalda so‘raladi)",
+        [GETSPN, target_arg, "-dc-ip", target, "-request", "-outputfile", str(prefix) + ".hashes"], outdir)
+    if Path(str(prefix) + ".hashes").exists():
+        Path(str(prefix) + ".hashes").chmod(0o600)
+
+
+def bloodhound_collect(target: str, domain: str, username: str, password: str,
+                       dc_host: str | None, outdir: Path) -> Path | None:
+    if not Path(BH_PY).exists() and not shutil.which("bloodhound-python"):
+        print("[!] bloodhound-python yo‘q; Windows’dagi SharpHound CE usulini README’dan ko‘ring.")
+        return None
+    prefix = safe_name(f"{domain}_{username}_{datetime.now().strftime('%Y%m%d-%H%M%S')}")
+    # Keep the password out of the operating-system argv and the captured logs.
+    code = ("import sys; from bloodhound import main; a=sys.argv[1:]; "
+            "secret=sys.stdin.readline().rstrip('\\n'); "
+            "a[a.index('__NECROTREE_SECRET__')]=secret; "
+            "sys.argv=['bloodhound-python', *a]; main()")
+    child_args = ["/usr/bin/python3", "-c", code, "-u", username, "-p", "__NECROTREE_SECRET__", "-d", domain,
+                  "-ns", target, "-c", "All", "--zip", "-op", prefix]
+    if dc_host:
+        child_args.extend(["-dc", dc_host])
+    print("\n[+] BloodHound.py collector (parol stdin orqali, process argumentiga emas)")
+    try:
+        cp = subprocess.run(child_args, cwd=outdir, input=password + "\n", text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=1800, check=False)
+        out = cp.stdout or ""
+        write_text(outdir / "bloodhound-collection.txt", out)
+        for line in out.splitlines()[:35]:
+            print("    " + line)
+        archives = sorted(outdir.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if archives:
+            archives[0].chmod(0o600)
+            print(f"[+] BloodHound ZIP: {archives[0]}")
+            return archives[0]
+        print(f"[!] BloodHound collector exit={cp.returncode}; ZIP topilmadi.")
+    except subprocess.TimeoutExpired:
+        print("[!] BloodHound collector 30 daqiqada tugamadi.")
+    except Exception as exc:
+        print(f"[!] BloodHound collector xatosi: {exc}")
+    return None
+
+
+def bloodhound_upload(file_path: Path, base_url: str, username: str, password: str,
+                      verify_tls: bool = True) -> bool:
+    """Upload ZIP/JSON to a BloodHound CE instance using the documented API flow."""
+    import ssl
+    base_url = base_url.rstrip("/")
+    if not base_url.startswith(("http://127.0.0.1", "http://localhost", "https://")):
+        print("[!] Eslatma: BloodHound login ma’lumoti tarmoq orqali yuboriladi. HTTPS yoki localhost ishlating.")
+    payload = json.dumps({"login_method": "secret", "username": username,
+                          "secret": password}).encode()
+    context = None if verify_tls else ssl._create_unverified_context()
+
+    def request(url: str, data: bytes | None = None, headers: dict[str, str] | None = None):
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST")
+        return urllib.request.urlopen(req, timeout=40, context=context)
+
+    try:
+        with request(base_url + "/api/v2/login", payload,
+            {"Content-Type": "application/json", "Accept": "application/json"}) as resp:
+            login = json.loads(resp.read().decode())
+        token = login.get("data", {}).get("session_token")
+        if not token:
+            print("[!] BloodHound API login token qaytarmadi.")
+            return False
+        auth = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        with request(base_url + "/api/v2/file-upload/start", b"", auth) as resp:
+            started = json.loads(resp.read().decode())
+        job_id = started.get("data", {}).get("id")
+        if job_id is None:
+            print("[!] Upload job ID olinmadi.")
+            return False
+        content_type = "application/zip" if file_path.suffix.lower() == ".zip" else "application/json"
+        headers = {**auth, "Content-Type": content_type, "X-File-Upload-Name": file_path.name}
+        with request(base_url + f"/api/v2/file-upload/{job_id}", file_path.read_bytes(), headers):
+            pass
+        with request(base_url + f"/api/v2/file-upload/{job_id}/end", b"", auth):
+            pass
+        print(f"[+] BloodHound CE ingest yuborildi: {file_path.name}; job={job_id}")
+        print(f"[+] Explorer: {base_url}/ui/explore")
+        return True
+    except urllib.error.HTTPError as exc:
+        print(f"[!] BloodHound upload HTTP {exc.code}: {exc.read(1000).decode(errors='replace')}")
+    except Exception as exc:
+        print(f"[!] BloodHound upload xatosi: {exc}")
+    return False
+
+
+def ensure_local_bloodhound(base_url: str) -> bool:
+    """Start the local CE stack and wait for its listener before API ingest."""
+    parsed = urlsplit(base_url)
+    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    if not BH_CLI.exists():
+        print(f"[!] Local BloodHound CLI topilmadi: {BH_CLI}")
+        return False
+    print("[+] Local BloodHound CE konteynerlarini ishga tushiryapman...")
+    try:
+        cp = subprocess.run([str(BH_CLI), "up"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, timeout=300, check=False)
+        if cp.returncode:
+            print(f"[!] bloodhound-cli up exit={cp.returncode}; log maxfiy qiymatlar bo‘lishi mumkinligi uchun ko‘rsatilmaydi.")
+            return False
+    except Exception as exc:
+        print(f"[!] Local BloodHound ishga tushmadi: {exc}")
+        return False
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((parsed.hostname, port), timeout=2):
+                print(f"[+] BloodHound CE listener tayyor: {parsed.hostname}:{port}")
+                return True
+        except OSError:
+            time.sleep(2)
+    print("[!] BloodHound CE 180 soniyada portni ochmadi.")
+    return False
+
+
+def command_doctor(_: argparse.Namespace) -> int:
+    commands = ["nmap", "ldapsearch", "smbclient", "rpcclient", "enum4linux-ng", "smbmap",
+                "bloodhound-python", "GetNPUsers.py", "GetUserSPNs.py", "evil-winrm", "certipy", "kerbrute"]
+    print("NecroTree dependency check (optional tools may be absent):")
+    for command in commands:
+        path = shutil.which(command)
+        print(f"  {'OK  ' if path else 'MISS'} {command:<20} {path or ''}")
+    print(f"  {'OK  ' if BH_CLI.exists() else 'MISS'} {'bloodhound-cli':<20} {BH_CLI}")
+    return 0
+
+
+def command_run(ns: argparse.Namespace) -> int:
+    target = validate_target(ns.target)
+    confirm_scope(target)
+    outdir = make_run(target)
+    print(f"\nNecroTree natija papkasi: {outdir}")
+    found_ports = tcp_scan(target, outdir, ns.udp)
+    print(f"\n[+] Ochilgan TCP portlar: {', '.join(map(str, found_ports)) or 'topilmadi / scan muvaffaqiyatsiz'}")
+    service_enum(target, ns.domain, found_ports, outdir)
+    users = set(anonymous_enum(target, outdir, ns.domain))
+    archive: Path | None = None
+    if ns.username:
+        password = getpass.getpass("AD hisob paroli (bu faylga saqlanmaydi): ")
+        credential_enum(target, ns.domain, ns.username, password, outdir, users)
+        users = kerberos_user_enum(target, ns.domain, users, outdir)
+        if ns.roast:
+            asrep_audit(target, ns.domain, users, outdir)
+            kerberoast_audit(target, ns.domain, ns.username, outdir)
+        adcs_audit(target, ns.domain, ns.username, password, found_ports, ns.dc_host, outdir)
+        if ns.bloodhound:
+            archive = bloodhound_collect(target, ns.domain, ns.username, password, ns.dc_host, outdir)
+        del password
+    else:
+        users = kerberos_user_enum(target, ns.domain, users, outdir)
+        if ns.roast or ns.bloodhound:
+            print("[!] AS-REP audit username list bilan ishlaydi; Kerberoast/BloodHound uchun --username kerak.")
+        if ns.roast:
+            asrep_audit(target, ns.domain, users, outdir)
+
+    summary = ["# NecroTree run", "", f"- Target: `{target}`", f"- Domain: `{ns.domain or 'unknown'}`",
+        f"- Time (UTC): `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
+        f"- Open TCP: `{', '.join(map(str, found_ports)) or 'none/scan failed'}`",
+        f"- Usernames collected: `{len(users)}`", "- Passwords: not recorded", "",
+        "## Files", *[f"- `{p.name}`" for p in sorted(outdir.iterdir()) if p.is_file()], ""]
+    write_text(outdir / "SUMMARY.md", "\n".join(summary))
+    secure_tree(outdir)
+    if archive and ns.upload_url:
+        bh_user = ns.bh_username or input("BloodHound CE username (usually admin): ").strip()
+        bh_pass = getpass.getpass("BloodHound CE paroli: ")
+        if ensure_local_bloodhound(ns.upload_url):
+            bloodhound_upload(archive, ns.upload_url, bh_user, bh_pass, not ns.insecure_tls)
+        del bh_pass
+    elif archive:
+        print(f"\nManual ingest: {archive}")
+        print("BloodHound CE > Administration > Data Collection > File Ingest > Upload File(s)")
+        print("Explorer: http://127.0.0.1:8080/ui/explore")
+    print(f"\n[+] Tugadi. Hisobot: {outdir / 'SUMMARY.md'}")
+    return 0
+
+
+def command_shell(ns: argparse.Namespace) -> int:
+    target = validate_target(ns.target)
+    confirm_scope(target)
+    if not shutil.which("evil-winrm"):
+        print("evil-winrm topilmadi. AD-Tools ichidagi PATH launcher’ini tekshiring.")
+        return 127
+    argv = ["evil-winrm", "-i", target, "-u", ns.username]
+    if ns.realm:
+        argv.extend(["-r", ns.realm])
+    if ns.port:
+        argv.extend(["-P", str(ns.port)])
+    # The supported Evil-WinRM CLI prompts interactively if -p is omitted.
+    return run_interactive("Evil-WinRM interaktiv shell", argv, ROOT)
+
+
+def command_bh(ns: argparse.Namespace) -> int:
+    action = "up" if ns.action == "start" else "down"
+    if not BH_CLI.exists():
+        print(f"bloodhound-cli topilmadi: {BH_CLI}")
+        return 127
+    return subprocess.run([str(BH_CLI), action], check=False).returncode
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="necro", description="Ruxsatli AD/lab uchun NecroTree enumeratori")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("doctor", help="mavjud tool’larni tekshirish").set_defaults(func=command_doctor)
+    run = sub.add_parser("run", help="bitta AD hostni TCP/UDP, anonim va credential bilan enumeratsiya qilish")
+    run.add_argument("target", help="bitta IP yoki DC hostname; CIDR/range qabul qilinmaydi")
+    run.add_argument("-d", "--domain", required=True, help="AD DNS domeni, masalan red1.local")
+    run.add_argument("--dc-host", help="DC FQDN; BloodHound DNS discovery uchun ixtiyoriy")
+    run.add_argument("-u", "--username", help="credentialed enum/roast/collector uchun user")
+    run.add_argument("--udp", action="store_true", help="AD UDP xizmatlari uchun qo‘shimcha scan")
+    run.add_argument("--no-roast", dest="roast", action="store_false", help="AS-REP/Kerberoast auditini o‘tkazib yuborish")
+    run.add_argument("--no-bloodhound", dest="bloodhound", action="store_false", help="BloodHound.py collection’ni o‘tkazib yuborish")
+    run.add_argument("--upload-url", help="ZIP’ni BloodHound CE’ga yuborish; localhost CE bo‘lsa avval bloodhound-cli up qilinadi")
+    run.add_argument("--bh-username", help="BloodHound CE API username; parol baribir yashirin so‘raladi")
+    run.add_argument("--insecure-tls", action="store_true", help="faqat self-signed HTTPS lab CE uchun TLS tekshiruvini o‘chirish")
+    run.set_defaults(func=command_run, roast=True, bloodhound=True)
+    shell = sub.add_parser("shell", help="aniq user so‘rovi bilan interaktiv Evil-WinRM shell")
+    shell.add_argument("target")
+    shell.add_argument("-u", "--username", required=True)
+    shell.add_argument("-r", "--realm", help="Kerberos realm; masalan RED1.LOCAL")
+    shell.add_argument("-P", "--port", type=int, default=5985)
+    shell.set_defaults(func=command_shell)
+    bh = sub.add_parser("bloodhound", help="local BloodHound CE stack boshqaruvi")
+    bh.add_argument("action", choices=["start", "stop"])
+    bh.set_defaults(func=command_bh)
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    ns = parser.parse_args()
+    try:
+        return int(ns.func(ns))
+    except KeyboardInterrupt:
+        print("\nTo‘xtatildi; mavjud natijalar saqlanib qoldi.", file=sys.stderr)
+        return 130
+    except ValueError as exc:
+        parser.error(str(exc))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
