@@ -14,8 +14,19 @@ NecroTree invokes the already installed programs through their public CLI interf
 | enum4linux-ng | Anonymous and authenticated SMB/RPC enumeration | [cddmp/enum4linux-ng](https://github.com/cddmp/enum4linux-ng) |
 | smbclient / rpcclient | SMB shares and RPC domain metadata | [Samba documentation](https://www.samba.org/samba/docs/current/man-html/) |
 | smbmap | Authenticated SMB share permission listing | [ShawnDEvans/smbmap](https://github.com/ShawnDEvans/smbmap) |
+| NetExec | Optional authenticated SMB share access checks | [SMB share enumeration docs](https://www.netexec.wiki/smb-protocol/enumeration/enumerate-shares-and-access) |
 | Evil-WinRM | Explicitly requested interactive WinRM client | [Hackplayers/evil-winrm](https://github.com/Hackplayers/evil-winrm) |
 | PowerView / PowerSploit | Existing Windows-side reference in the user’s AD-Tools tree | [PowerSploit](https://github.com/PowerShellMafia/PowerSploit) |
+| Windows LAPS / gMSA | Detection-only LDAP queries for configured LAPS systems and gMSA objects | [LAPS schema](https://learn.microsoft.com/en-us/windows-server/identity/laps/laps-technical-reference), [gMSA overview](https://learn.microsoft.com/en-us/windows/security/identity-protection/access-control/service-accounts) |
+
+## Research notes
+
+- NetExec documents `--shares` access checks and `READ` / `WRITE` filters. NecroTree keeps SMBMap as the installed fallback, and uses the Python module wrapper for optional NetExec so its password is not placed in the OS process arguments.
+- Nmap `-sV` can identify service versions on nonstandard ports, so the optional full TCP scan retains version and default-script detection.
+- Samba documents that `smbclient` needs `recurse` enabled for recursive `mget`; share collection uses that behavior and writes only below the current run directory.
+- BloodHound CE uses dedicated collectors for AD graph data. NecroTree keeps its existing BloodHound.py collection and CE ingest option rather than treating LDAP output as a substitute for graph edges.
+- LAPS queries are deliberately detection-only: they request computer names and OS fields, not password attributes. gMSA discovery is based on the documented `msDS-GroupManagedServiceAccount` object class.
+- AD schema follow-up: [Microsoft LAPS schema and rights](https://learn.microsoft.com/en-us/windows-server/identity/laps/laps-technical-reference) and [Microsoft gMSA overview](https://learn.microsoft.com/en-us/windows/security/identity-protection/access-control/service-accounts).
 
 Local reference material includes `~/Downloads/AD-Tools/COMMANDS.md`, the AD enumeration cheatsheet PDF in `~/Downloads`, and the existing tool/source directories under `~/Downloads/AD-Tools/HTB-Academy-Tools/sources/`, `PowerSploit/`, `windapsearch/`, `SharpHound/`, and `BloodHoundCE/`. NecroTree uses normal command execution instead of adapting source code, so each upstream project keeps its original license and update path.
 

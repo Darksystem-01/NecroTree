@@ -5,9 +5,13 @@ NecroTree — ruxsat berilgan HTB/CTF yoki o‘zingiz boshqaradigan Active Direc
 ## Tez boshlash
 
 ```bash
+necro                 # interaktiv terminal menyusi
+necro tui             # xuddi shu menyu
 necro doctor
 necro run 10.10.10.10 -d corp.local -u alice --dc-host dc01.corp.local
 ```
+
+Menyudan guided AD run, tool’lar holati, so‘nggi run summary’si, BloodHound CE va Evil-WinRM’ni tanlaysiz. `necro run ...` kabi argumentli usul ham to‘liq saqlangan.
 
 Ish boshlanishida ruxsat borligini tasdiqlash so‘raladi. Domen paroli yashirin terminal promptida olinadi; password faylga yoki hisobotga yozilmaydi. To‘liq natija vaqt belgili `runs/` ichiga tushadi.
 
@@ -43,16 +47,21 @@ necro shell 10.10.10.10 -u 'CORP\alice' -P 5985
 
 `--upload-url` bo‘lmasa, collector ZIP yo‘lini va BloodHound CE’dagi qo‘lda import joyini chiqaradi. Localhost URL berilsa, uploaddan oldin `bloodhound-cli up` ishga tushadi va listener kutadi; remote CE’ni avtomatik start qilishga urinmaydi. API login terminalda yashirin so‘raladi. O‘z-o‘zidan hech qachon shell ochilmaydi; `shell` alohida, aniq buyruq.
 
+## Guided terminal menyusi
+
+Argumentlarni yodlash shart emas: `necro` yoki `necro tui` deb ishga tushirib, **1 — Guided AD enumeration** ni tanlang. Menyu target, domen, username, to‘liq TCP scan, UDP, share yig‘imi, Kerberos audit va BloodHound savollarini birma-bir so‘raydi. Run nomi va scope tasdig‘i ham ish davomida so‘raladi. Shell alohida tanlanadi.
+
 ## Nimani yig‘adi
 
 - 34 TCP portda Nmap `-sV -sC` tekshiruvi; `--udp` bilan 12 UDP port.
-- Anonim LDAP RootDSE, user/group/computer, OU/GPO/trust, password-policy hamda configuration partition’dagi PKI/CA obyektlari (server ruxsatiga qarab); credential bilan qidiruvlar kengayadi.
+- Anonim LDAP RootDSE, user/group/computer, OU/GPO/trust, password-policy hamda configuration partition’dagi PKI/CA obyektlari (server ruxsatiga qarab); credential bilan gMSA, delegation, `adminCount=1` va LAPS parol atributi o‘rnatilgan kompyuterlar ham aniqlanadi. LAPS tekshiruvi faqat kompyuter nomlarini oladi, parol atributi qiymatini so‘ramaydi.
 - Anonim SMB share, RPC endpoint mapping/domain info, user va group tekshiruvi; `enum4linux-ng`.
 - Ochiq DNS’da SOA, reverse, LDAP/Kerberos SRV; HTTP/WinRM javob sarlavhalari; TLS sertifikat/handshake ma’lumoti.
 - Kredensial berilsa LDAP obyektlari, SMB share va o‘qish mumkin bo‘lgan share yo‘llari, RPC endpoint mapping/WMI-DCOM va Impacket user ma’lumoti enum qilinadi.
 - Credential bilan `smbmap -r` share/yo‘l ruxsatlarini tekshiradi; NetExec (`nxc`) o‘rnatilgan bo‘lsa `--shares` ham ishlaydi. NetExec paroli Python wrapper’ga stdin orqali o‘tadi va process argv/report’ta yozilmaydi. `nxc` yo‘q bo‘lsa SMBMap natijasi saqlanadi.
 - SMB share ro‘yxatidan `ADMIN$`, `C$`, `D$`, `E$`, `IPC$`, `PRINT$` tashqarisidagi share’lar uchun yuklab olishni taklif qiladi. `--download-shares` promptni olib tashlaydi. Har bir share `runs/<nom>/shares/<share>/` ichida o‘z katalog tuzilmasi bilan olinadi; o‘qilmaydigan fayl va xatolar share logida qoladi.
 - Yig‘ilgan fayllarda config/credential markerlarni mahalliy tekshiradi. `share-artifact-index.md` faqat fayl yo‘li va marker turini ko‘rsatadi, topilgan maxfiy qiymatlarni ko‘rsatmaydi.
+- Har bir run yakunida portlar va yig‘ilgan artefactlarga qarab `TRIAGE.md` yozadi; unda qaysi natija fayllarini keyin ko‘rish kerakligi ko‘rsatiladi.
 - Kerbrute orqali username’larni safe mode’da tekshirish, user ro‘yxati bilan AS-REP pre-auth auditi; hisob bilan SPN/Kerberoast auditi.
 - Kredensialli Certipy `find` orqali AD CS CA/template misconfig auditi.
 - BloodHound.py `All` collector ZIP. Bu tizimdagi BloodHound.py legacy collector; natija CE’ga yuklanishi mumkin, ammo kollektor xatolari bo‘lsa Windows’dagi `SharpHound/SharpHound.exe -c All` bilan to‘plab, CE UI’dan ZIP import qiling.

@@ -366,6 +366,14 @@ LDAP_QUERIES = {
     "trusts": ("(objectClass=trustedDomain)",
                ["trustPartner", "trustDirection", "trustType", "trustAttributes", "flatName"]),
     "ous": ("(objectCategory=organizationalUnit)", ["ou", "name", "description", "gPLink"]),
+    "gmsa-accounts": ("(objectClass=msDS-GroupManagedServiceAccount)",
+                      ["cn", "sAMAccountName", "servicePrincipalName", "msDS-GroupMSAMembership"]),
+    "delegation": ("(|(msDS-AllowedToDelegateTo=*)(userAccountControl:1.2.840.113556.1.4.803:=524288)(userAccountControl:1.2.840.113556.1.4.803:=16777216))",
+                    ["sAMAccountName", "dNSHostName", "userAccountControl", "msDS-AllowedToDelegateTo"]),
+    "admincount-objects": ("(adminCount=1)", ["sAMAccountName", "cn", "objectCategory", "memberOf"]),
+    # Detection-only filters: return computer names, never LAPS password attributes.
+    "laps-password-configured": ("(|(ms-Mcs-AdmPwd=*)(msLAPS-Password=*)(msLAPS-EncryptedPassword=*))",
+                                  ["cn", "dNSHostName", "operatingSystem"]),
 }
 
 
@@ -694,6 +702,124 @@ def command_doctor(_: argparse.Namespace) -> int:
     return 0
 
 
+def ask_yes_no(question: str, default: bool = False) -> bool:
+    suffix = "[Y/n] " if default else "[y/N] "
+    answer = input(question + " " + suffix).strip().lower()
+    if not answer:
+        return default
+    return answer in {"y", "yes", "ha"}
+
+
+def choose_guided_run() -> int:
+    target = input("Target IP/hostname: ").strip()
+    domain = input("AD domain (masalan red1.local): ").strip()
+    username = input("Username (anonim enum uchun bo‘sh qoldiring): ").strip() or None
+    all_ports = ask_yes_no("TCP 1–65535 to‘liq scan qilinsin?", False)
+    udp = ask_yes_no("Qo‘shimcha UDP portlari tekshirilsinmi?", False)
+    download = ask_yes_no("O‘qiladigan oddiy SMB share’lar yig‘ilsinmi?", False)
+    roast = True
+    bloodhound = bool(username)
+    if username:
+        roast = ask_yes_no("AS-REP/Kerberoast auditini qo‘shilsinmi?", True)
+        bloodhound = ask_yes_no("BloodHound collection qilinsinmi?", True)
+    ns = argparse.Namespace(target=target, domain=domain, dc_host=None, username=username,
+        name=None, all_ports=all_ports, udp=udp, download_shares=download,
+        roast=roast, bloodhound=bloodhound, upload_url=None, bh_username=None,
+        insecure_tls=False)
+    return command_run(ns)
+
+
+def show_recent_run() -> None:
+    runs = sorted((p for p in RUNS.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True) if RUNS.exists() else []
+    if not runs:
+        print("Hali NecroTree run natijasi yo‘q.")
+        return
+    for index, path in enumerate(runs[:20], 1):
+        print(f"{index:>2}. {path.name}")
+    answer = input("Ko‘rish uchun raqam (Enter — qaytish): ").strip()
+    if not answer:
+        return
+    try:
+        chosen = runs[int(answer) - 1]
+    except (ValueError, IndexError):
+        print("Raqam mos kelmadi.")
+        return
+    summary = chosen / "SUMMARY.md"
+    if not summary.exists():
+        print(f"Summary topilmadi: {summary}")
+    elif shutil.which("less"):
+        subprocess.run(["less", "-R", str(summary)], check=False)
+    else:
+        print(summary.read_text(encoding="utf-8", errors="replace"))
+
+
+def write_triage(outdir: Path, target: str, ports: list[int], users: set[str],
+                 share_dirs: list[Path], archive: Path | None) -> None:
+    """Create a compact, evidence-linked checklist from this run's results."""
+    actions: list[tuple[str, str]] = []
+    if 445 in ports:
+        actions.append(("SMB", "`smb-share-permissions.txt` va `smb-auth-shares.txt`ni ko‘ring; yig‘ilgan fayllar `shares/` ichida."))
+    if {389, 636, 3268, 3269} & set(ports):
+        actions.append(("LDAP/AD", "`ldap-*-users.txt`, `ldap-*-groups.txt`, `ldap-*-gmsa-accounts.txt`, `ldap-*-delegation.txt`, `ldap-*-admincount-objects.txt` va `ldap-*-laps-password-configured.txt`ni ko‘rib chiqing."))
+    if 88 in ports:
+        actions.append(("Kerberos", "`users.txt`, `asrep-hashes.txt` va `kerberoast.hashes` bor-yo‘qligini tekshiring; hashlarni faqat ruxsatli offline auditga ishlating."))
+    if {80, 443, 8080, 8443} & set(ports):
+        actions.append(("Web", "`http-*.txt` hamda Nmap service/script natijasini ko‘rib, web host nomi va qo‘shimcha virtual hostlarni tekshiring."))
+    if {5985, 5986} & set(ports):
+        actions.append(("WinRM", "Ruxsatli topilgan credential bilan alohida `necro shell` sessiyasini ko‘rib chiqing."))
+    if 1433 in ports:
+        actions.append(("MSSQL", "`nmap-tcp.txt` natijasini ko‘rib, SPN va topilgan credentiallar bilan ruxsatli autentifikatsiya tekshiruvini rejalang."))
+    adcs = outdir / "adcs-certipy-find.txt"
+    if adcs.exists():
+        actions.append(("AD CS", "`adcs-certipy-find.txt` ichidagi CA/template va ESC natijalarini ko‘rib chiqing."))
+    if archive and archive.exists():
+        actions.append(("BloodHound", f"Graph collection tayyor: `{archive.name}`. CE Explorer’da shortest paths va ACL edge’larni ko‘ring."))
+    if share_dirs:
+        actions.append(("Share artifactlari", "`share-artifact-index.md`dagi fayl yo‘llarini tekshiring; indeks secret qiymatlarini ataylab ko‘rsatmaydi."))
+    lines = ["# NecroTree triage", "", f"- Target: `{target}`",
+             f"- Open TCP: `{', '.join(map(str, ports)) or 'none / scan failed'}`",
+             f"- Usernames: `{len(users)}`", "", "## Birinchi ko‘riladigan joylar", ""]
+    if actions:
+        lines.extend(f"{i}. **{title}:** {body}" for i, (title, body) in enumerate(actions, 1))
+    else:
+        lines.append("Port yoki AD artefact topilmadi; `nmap-tcp.txt` va mavjud protocol loglarini ko‘ring.")
+    lines.extend(["", "Bu triage yo‘riqnoma, avtomatik eksploit emas. Har bir natijani manba logi bilan tekshiring.", ""])
+    write_text(outdir / "TRIAGE.md", "\n".join(lines))
+
+
+def command_tui(_: argparse.Namespace) -> int:
+    """Friendly terminal menu; the normal argument-based CLI remains available."""
+    while True:
+        print("\n╭──────────────────────────────────────╮")
+        print("│ NecroTree · AD lab navigator         │")
+        print("├──────────────────────────────────────┤")
+        print("│ 1  Guided AD enumeration             │")
+        print("│ 2  Check tools                       │")
+        print("│ 3  Open recent run summary           │")
+        print("│ 4  Start BloodHound CE               │")
+        print("│ 5  Stop BloodHound CE                │")
+        print("│ 6  Open Evil-WinRM shell             │")
+        print("│ 0  Exit                              │")
+        print("╰──────────────────────────────────────╯")
+        choice = input("Tanlang: ").strip()
+        if choice == "0":
+            return 0
+        if choice == "1":
+            choose_guided_run()
+        elif choice == "2":
+            command_doctor(argparse.Namespace())
+        elif choice == "3":
+            show_recent_run()
+        elif choice in {"4", "5"}:
+            command_bh(argparse.Namespace(action="start" if choice == "4" else "stop"))
+        elif choice == "6":
+            command_shell(argparse.Namespace(target=input("Target IP/hostname: ").strip(),
+                username=input("Username: ").strip(), realm=input("Realm (bo‘sh — skip): ").strip() or None,
+                port=5985))
+        else:
+            print("Tanlovni menyudagi raqamlardan kiriting.")
+
+
 def command_run(ns: argparse.Namespace) -> int:
     target = validate_target(ns.target)
     confirm_scope(target)
@@ -728,6 +854,7 @@ def command_run(ns: argparse.Namespace) -> int:
         if ns.roast:
             asrep_audit(target, ns.domain, users, outdir)
 
+    write_triage(outdir, target, found_ports, users, share_dirs, archive)
     summary = ["# NecroTree run", "", f"- Target: `{target}`", f"- Domain: `{ns.domain or 'unknown'}`",
         f"- Time (UTC): `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
         f"- Open TCP: `{', '.join(map(str, found_ports)) or 'none/scan failed'}`",
@@ -775,7 +902,8 @@ def command_bh(ns: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="necro", description="Ruxsatli AD/lab uchun NecroTree enumeratori")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("tui", help="interaktiv terminal menyusini ochish").set_defaults(func=command_tui)
     sub.add_parser("doctor", help="mavjud tool’larni tekshirish").set_defaults(func=command_doctor)
     run = sub.add_parser("run", help="bitta AD hostni TCP/UDP, anonim va credential bilan enumeratsiya qilish")
     run.add_argument("target", help="bitta IP yoki DC hostname; CIDR/range qabul qilinmaydi")
@@ -809,6 +937,8 @@ def main() -> int:
     parser = build_parser()
     ns = parser.parse_args()
     try:
+        if ns.command is None:
+            return int(command_tui(ns))
         return int(ns.func(ns))
     except KeyboardInterrupt:
         print("\nTo‘xtatildi; mavjud natijalar saqlanib qoldi.", file=sys.stderr)
