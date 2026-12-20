@@ -39,9 +39,9 @@ necro shell 10.10.10.10 -u 'CORP\alice' -P 5985
 
 - 34 TCP portda Nmap `-sV -sC` tekshiruvi; `--udp` bilan 12 UDP port.
 - Anonim LDAP RootDSE, user/group/computer, OU/GPO/trust, password-policy hamda configuration partition’dagi PKI/CA obyektlari (server ruxsatiga qarab); credential bilan qidiruvlar kengayadi.
-- Anonim SMB share, RPC domain info, user va group tekshiruvi; `enum4linux-ng`.
+- Anonim SMB share, RPC endpoint mapping/domain info, user va group tekshiruvi; `enum4linux-ng`.
 - Ochiq DNS’da SOA, reverse, LDAP/Kerberos SRV; HTTP/WinRM javob sarlavhalari; TLS sertifikat/handshake ma’lumoti.
-- Kredensial berilsa LDAP, SMB share va RPC enum; SMBMap parolni alohida promptda so‘raydi.
+- Kredensial berilsa LDAP obyektlari, SMB share va o‘qish mumkin bo‘lgan share yo‘llari, RPC endpoint mapping/WMI-DCOM va Impacket user ma’lumoti enum qilinadi.
 - Kerbrute orqali username’larni safe mode’da tekshirish, user ro‘yxati bilan AS-REP pre-auth auditi; hisob bilan SPN/Kerberoast auditi.
 - Kredensialli Certipy `find` orqali AD CS CA/template misconfig auditi.
 - BloodHound.py `All` collector ZIP. Bu tizimdagi BloodHound.py legacy collector; natija CE’ga yuklanishi mumkin, ammo kollektor xatolari bo‘lsa Windows’dagi `SharpHound/SharpHound.exe -c All` bilan to‘plab, CE UI’dan ZIP import qiling.
@@ -54,7 +54,7 @@ NecroTree parol spray qilmaydi, credential dump/DCSync qilmaydi, persistence o�
 
 ## Talablar
 
-Python 3; `nmap`, `ldapsearch`, `smbclient`, `rpcclient`, `enum4linux-ng`, `smbmap`, `bloodhound-python`, Impacket `GetNPUsers.py` va `GetUserSPNs.py`, `evil-winrm`, `certipy`, `kerbrute`. DNS/web/TLS tekshiruvlariga `dig`, `curl`, `openssl`, `timeout` ishlatiladi. `necro doctor` mavjud buyruqlarni ko‘rsatadi. Ixtiyoriy utilita topilmasa, boshqa tekshiruvlar davom etadi.
+Python 3; `nmap`, `ldapsearch`, `smbclient`, `rpcclient`, `enum4linux-ng`, `smbmap`, `bloodhound-python`, Impacket `rpcdump.py`, `GetADUsers.py`, `GetNPUsers.py` va `GetUserSPNs.py`, `evil-winrm`, `certipy`, `kerbrute`. DNS/web/TLS tekshiruvlariga `dig`, `curl`, `openssl`, `timeout` ishlatiladi. `necro doctor` mavjud buyruqlarni ko‘rsatadi. Ixtiyoriy utilita topilmasa, boshqa tekshiruvlar davom etadi.
 
 ## O‘rnatilgan lokal buyruq
 
