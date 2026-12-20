@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+runs/
+.venv/
+.env
+*.pfx
+*.p12
+*.key
+*.ccache
+*.kirbi
+*.hashes
+asrep-hashes.txt
+users.txt
