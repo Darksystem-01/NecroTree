@@ -1,0 +1,22 @@
+# Tooling references
+
+NecroTree invokes the already installed programs through their public CLI interfaces. It does not vendor or copy their source code. Their output, option names, and roles were checked against the local installation and upstream documentation/source entrypoints.
+
+| Component | Use in NecroTree | Upstream reference |
+|---|---|---|
+| Nmap | TCP/UDP service discovery and version/script scan | [Nmap Reference Guide](https://nmap.org/book/man.html) |
+| BloodHound.py | Linux LDAP/SMB/RPC collection into JSON/ZIP | [dirkjanm/BloodHound.py](https://github.com/dirkjanm/BloodHound.py) |
+| SharpHound CE | Recommended Windows-side collection fallback | [SpecterOps/SharpHound](https://github.com/SpecterOps/SharpHound) |
+| BloodHound CE | Optional API ingest and graph exploration | [CE Quickstart](https://github.com/specterops/bloodhound-docs/blob/main/docs/get-started/quickstart/community-edition-quickstart.mdx), [API guide](https://bloodhound.specterops.io/integrations/bloodhound-api/working-with-api) |
+| Impacket | GetNPUsers AS-REP and GetUserSPNs Kerberoast audit | [fortra/impacket](https://github.com/fortra/impacket) |
+| Certipy | AD CS CA/template discovery and vulnerability checks | [ly4k/Certipy](https://github.com/ly4k/Certipy) |
+| Kerbrute | Low-rate, safe-mode Kerberos username validation | [ropnop/kerbrute](https://github.com/ropnop/kerbrute) |
+| enum4linux-ng | Anonymous and authenticated SMB/RPC enumeration | [cddmp/enum4linux-ng](https://github.com/cddmp/enum4linux-ng) |
+| smbclient / rpcclient | SMB shares and RPC domain metadata | [Samba documentation](https://www.samba.org/samba/docs/current/man-html/) |
+| smbmap | Authenticated SMB share permission listing | [ShawnDEvans/smbmap](https://github.com/ShawnDEvans/smbmap) |
+| Evil-WinRM | Explicitly requested interactive WinRM client | [Hackplayers/evil-winrm](https://github.com/Hackplayers/evil-winrm) |
+| PowerView / PowerSploit | Existing Windows-side reference in the user’s AD-Tools tree | [PowerSploit](https://github.com/PowerShellMafia/PowerSploit) |
+
+Local reference material includes `~/Downloads/AD-Tools/COMMANDS.md`, the AD enumeration cheatsheet PDF in `~/Downloads`, and the existing tool/source directories under `~/Downloads/AD-Tools/HTB-Academy-Tools/sources/`, `PowerSploit/`, `windapsearch/`, `SharpHound/`, and `BloodHoundCE/`. NecroTree uses normal command execution instead of adapting source code, so each upstream project keeps its original license and update path.
+
+The official `bloodhound-cli` manages local BloodHound containers; it is not used as an upload client. ZIP ingest uses BloodHound CE’s API endpoints. If automatic ingest is unavailable, import the ZIP from **Administration → Data Collection → File Ingest** in the CE UI.
