@@ -296,7 +296,7 @@ def scan_share_artifacts(share_dirs: list[Path], outdir: Path) -> int:
         r"web\.config|appsettings|\.kdbx$|\.rdp$|\.pem$|\.key$|\.pfx$|\.ppk$|"
         r"\.config$|\.ini$|\.ps1$|\.bat$|\.cmd$|\.xml$|\.sql$|\.bak$)"
     )
-    markers = re.compile(r"(?i)(cpassword|password|passwd|credential|client_secret|api[_-]?key|BEGIN .*PRIVATE KEY|flag\{)")
+    markers = re.compile(r"(?i)(cpassword|password|passwd|credential|client_secret|api[_-]?key|BEGIN .*PRIVATE KEY|(?:HTB|JET|flag)\{)")
     hits: list[str] = ["# Share artifact index", "", "Secret values are intentionally omitted.", ""]
     for share_dir in share_dirs:
         for path in share_dir.rglob("*"):
@@ -713,6 +713,9 @@ def ask_yes_no(question: str, default: bool = False) -> bool:
 def choose_guided_run() -> int:
     target = input("Target IP/hostname: ").strip()
     domain = input("AD domain (masalan red1.local): ").strip()
+    if not domain:
+        print("AD domain bo‘sh bo‘lmasligi kerak.")
+        return 2
     username = input("Username (anonim enum uchun bo‘sh qoldiring): ").strip() or None
     all_ports = ask_yes_no("TCP 1–65535 to‘liq scan qilinsin?", False)
     udp = ask_yes_no("Qo‘shimcha UDP portlari tekshirilsinmi?", False)
