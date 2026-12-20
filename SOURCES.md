@@ -19,4 +19,12 @@ NecroTree invokes the already installed programs through their public CLI interf
 
 Local reference material includes `~/Downloads/AD-Tools/COMMANDS.md`, the AD enumeration cheatsheet PDF in `~/Downloads`, and the existing tool/source directories under `~/Downloads/AD-Tools/HTB-Academy-Tools/sources/`, `PowerSploit/`, `windapsearch/`, `SharpHound/`, and `BloodHoundCE/`. NecroTree uses normal command execution instead of adapting source code, so each upstream project keeps its original license and update path.
 
+## Source-level interface review
+
+- BloodHound.py’s local `bloodhound/__init__.py` parser confirms `-u`, `-p`, `-d`, `-ns`, `-dc`, `-c`, `--zip`, and output-prefix behavior. NecroTree calls the Python entrypoint with a stdin-fed secret placeholder, then writes collector output in the run directory.
+- Impacket’s `rpcdump.py`, `GetADUsers.py`, `GetNPUsers.py`, and `GetUserSPNs.py` entrypoints were checked for target syntax and authentication options. The password wrapper substitutes a placeholder in-process after spawning, keeping it out of OS process arguments. Hash-producing output is stored with mode 0600.
+- Certipy’s `entry.py` and `lib/target.py` show the `find` command and hidden password prompt behavior. NecroTree supplies the password through stdin and writes only the scan output.
+- enum4linux-ng’s `-A` / `-oA` paths, smbmap’s `--prompt` / recursive `-r` options, and Evil-WinRM’s hidden password prompt were checked. The shell is a separate explicit command; it is never opened as part of enumeration.
+- The upstream projects’ licenses remain in the source tree under `HTB-Academy-Tools/sources/`; this repository does not copy their implementation files.
+
 The official `bloodhound-cli` manages local BloodHound containers; it is not used as an upload client. ZIP ingest uses BloodHound CE’s API endpoints. If automatic ingest is unavailable, import the ZIP from **Administration → Data Collection → File Ingest** in the CE UI.
