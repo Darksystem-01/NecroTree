@@ -60,10 +60,10 @@ def validate_target(value: str) -> str:
     return value
 
 
-def make_run(target: str) -> Path:
+def make_run(target: str, label: str) -> Path:
     RUNS.mkdir(parents=True, exist_ok=True, mode=0o700)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    path = RUNS / f"{stamp}_{safe_name(target)}"
+    path = RUNS / f"{stamp}_{safe_name(label)}_{safe_name(target)}"
     path.mkdir(mode=0o700)
     return path
 
@@ -94,7 +94,8 @@ def secure_tree(root: Path) -> None:
 
 
 def run_capture(label: str, argv: list[str], outdir: Path, timeout: int = 180,
-                stdin: str | None = None, env: dict[str, str] | None = None) -> tuple[int, str]:
+                stdin: str | None = None, env: dict[str, str] | None = None,
+                cwd: Path | None = None) -> tuple[int, str]:
     """Run a non-interactive tool, preserve full output, and avoid shell parsing."""
     safe = [str(x) for x in argv]
     print(f"\n[+] {label}")
@@ -102,7 +103,7 @@ def run_capture(label: str, argv: list[str], outdir: Path, timeout: int = 180,
     try:
         cp = subprocess.run(safe, input=stdin, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=timeout, env=env,
-                            check=False)
+                            check=False, cwd=cwd)
         result = cp.stdout or ""
         write_text(outdir / f"{safe_name(label)}.txt", result)
         lines = result.splitlines()
@@ -169,6 +170,36 @@ def run_secret_cli(label: str, script: str, args: list[str], password: str,
         return 127, result
 
 
+def run_module_secret_cli(label: str, module: str, args: list[str], password: str,
+                          outdir: Path, timeout: int = 300) -> tuple[int, str]:
+    """Run a Python-installed NetExec/CME module with its password kept off argv."""
+    code = ("import runpy,sys; module=sys.argv[1]; a=sys.argv[2:]; "
+            "secret=sys.stdin.readline().rstrip('\\n'); "
+            "a=[x.replace('__NECROTREE_SECRET__',secret) for x in a]; "
+            "sys.argv=[module,*a]; runpy.run_module(module,run_name='__main__')")
+    argv = [sys.executable, "-c", code, module, *args]
+    print(f"\n[+] {label} (credential process argv’ga yozilmaydi)")
+    try:
+        cp = subprocess.run(argv, input=password + "\n", text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, timeout=timeout, check=False)
+        result = (cp.stdout or "").replace(password, "[REDACTED]")
+        write_text(outdir / f"{safe_name(label)}.txt", result)
+        for line in result.splitlines()[:35]:
+            print("    " + line)
+        if cp.returncode:
+            print(f"    [!] exit={cp.returncode}; tool mavjud bo‘lmasligi yoki xato bo‘lishi mumkin")
+        return cp.returncode, result
+    except subprocess.TimeoutExpired as exc:
+        result = (exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes)
+                  else exc.stdout or "") + f"\n[TIMEOUT after {timeout}s]\n"
+        write_text(outdir / f"{safe_name(label)}.txt", result.replace(password, "[REDACTED]"))
+        return 124, result
+    except Exception as exc:
+        result = f"[ERROR] {type(exc).__name__}: {exc}\n"
+        write_text(outdir / f"{safe_name(label)}.txt", result)
+        return 1, result
+
+
 def confirm_scope(target: str) -> None:
     print(f"Nishon: {target}")
     print("Faqat o‘zingizga tegishli yoki yozma ruxsat berilgan HTB/CTF/lab tizimida davom eting.")
@@ -176,8 +207,9 @@ def confirm_scope(target: str) -> None:
         raise SystemExit("To‘xtatildi: ruxsat tasdiqlanmadi.")
 
 
-def tcp_scan(target: str, outdir: Path, udp: bool = False) -> list[int]:
-    ports = ",".join(map(str, TCP_PORTS))
+def tcp_scan(target: str, outdir: Path, udp: bool = False,
+             all_ports: bool = False) -> list[int]:
+    ports = "-" if all_ports else ",".join(map(str, TCP_PORTS))
     rc, output = run_capture("nmap-tcp", ["nmap", "-Pn", "-sT", "-sV", "-sC", "--open",
         "-T4", "--reason", "-p", ports, "-oN", str(outdir / "nmap-tcp.nmap"), target],
         outdir, timeout=1200)
@@ -191,6 +223,105 @@ def tcp_scan(target: str, outdir: Path, udp: bool = False) -> list[int]:
             "-p", ",".join(map(str, UDP_PORTS)), "-oN", str(outdir / "nmap-udp.nmap"), target],
             outdir, timeout=1800)
     return found
+
+
+def smb_disk_shares(text: str) -> list[str]:
+    """Extract disk shares from Samba's `smbclient -L` output."""
+    shares: list[str] = []
+    for line in text.splitlines():
+        match = re.match(r"^\s*([^\s]+)\s+Disk(?:\s|$)", line, re.IGNORECASE)
+        if match:
+            name = match.group(1)
+            if name not in shares:
+                shares.append(name)
+    return shares
+
+
+def readable_smb_shares(permission_text: str, listed: list[str]) -> list[str]:
+    """Use SMBMap's share-level READ result when it produced a recognizable table."""
+    permissions: dict[str, str] = {}
+    for share in listed:
+        pattern = re.compile(rf"(?im)^\s*{re.escape(share)}\s+(READ(?:\s+ONLY)?|READ\s*,\s*WRITE|NO ACCESS)\b")
+        match = pattern.search(permission_text)
+        if match:
+            permissions[share.casefold()] = match.group(1).upper()
+    if not permissions:
+        return listed
+    return [s for s in listed if permissions.get(s.casefold(), "READ") != "NO ACCESS"]
+
+
+def download_smb_shares(target: str, username: str, domain: str, auth: Path,
+                        listed: list[str], outdir: Path, download_all: bool) -> list[Path]:
+    """Collect readable non-admin shares into this run's private evidence folder."""
+    if not listed:
+        print("[+] SMB disk share topilmadi; yig‘ish o‘tkazilmadi.")
+        return []
+    restricted = {"ADMIN$", "C$", "D$", "E$", "IPC$", "PRINT$"}
+    ordinary = [s for s in listed if s.upper() not in restricted]
+    special = [s for s in listed if s.upper() in restricted]
+    print(f"[+] SMB disk share’lar: {', '.join(listed)}")
+    if special:
+        write_text(outdir / "smb-special-shares-skipped.txt",
+                   "Admin/system share’lar default bo‘yicha yig‘ilmadi: " + ", ".join(special) + "\n")
+    if not ordinary:
+        print("[+] Maxsus bo‘lmagan SMB share yo‘q.")
+        return []
+    if not download_all:
+        answer = input("Maxsus bo‘lmagan share’lardan o‘qiladiganlarini to‘liq yuklab olaymi? [y/N] ").strip().lower()
+        if answer not in {"y", "yes", "ha"}:
+            print("[+] SMB yig‘ish foydalanuvchi tanlovi bilan o‘tkazib yuborildi.")
+            return []
+    root = outdir / "shares"
+    root.mkdir(mode=0o700, exist_ok=True)
+    downloaded: list[Path] = []
+    for share in ordinary:
+        dest = root / safe_name(share)
+        dest.mkdir(mode=0o700, exist_ok=True)
+        # smbclient's recursive mget preserves the share's directory tree. `all` also
+        # includes dot-prefixed names; errors for unreadable paths stay in the log.
+        rc, result = run_capture(f"smb-download-{safe_name(share)}", ["smbclient", "-A", str(auth),
+            f"//{target}/{share}", "-c", "recurse ON; prompt OFF; mget *; mget .*"],
+            outdir, 1800, cwd=dest)
+        if rc == 0:
+            downloaded.append(dest)
+        else:
+            print(f"    [!] {share}: ayrim fayllar o‘qilmadi; logni tekshiring.")
+    return downloaded
+
+
+def scan_share_artifacts(share_dirs: list[Path], outdir: Path) -> int:
+    """Index likely credential/config artifacts locally without printing secret values."""
+    interesting_names = re.compile(
+        r"(?i)(unattend|sysprep|groups\.xml|services\.xml|scheduledtasks\.xml|"
+        r"web\.config|appsettings|\.kdbx$|\.rdp$|\.pem$|\.key$|\.pfx$|\.ppk$|"
+        r"\.config$|\.ini$|\.ps1$|\.bat$|\.cmd$|\.xml$|\.sql$|\.bak$)"
+    )
+    markers = re.compile(r"(?i)(cpassword|password|passwd|credential|client_secret|api[_-]?key|BEGIN .*PRIVATE KEY|flag\{)")
+    hits: list[str] = ["# Share artifact index", "", "Secret values are intentionally omitted.", ""]
+    for share_dir in share_dirs:
+        for path in share_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                rel = str(path.relative_to(outdir))
+            except ValueError:
+                continue
+            if interesting_names.search(path.name):
+                hits.append(f"- Interesting filename: `{rel}`")
+            if path.stat().st_size > 4 * 1024 * 1024:
+                continue
+            try:
+                data = path.read_bytes()
+                if b"\0" in data[:4096]:
+                    continue
+                text = data.decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            matched = sorted({m.group(0).lower() for m in markers.finditer(text)})
+            if matched:
+                hits.append(f"- Marker(s) {', '.join('`'+m+'`' for m in matched)}: `{rel}`")
+    write_text(outdir / "share-artifact-index.md", "\n".join(hits) + "\n")
+    return len(hits) - 4
 
 
 def service_enum(target: str, domain: str | None, ports: list[int], outdir: Path) -> None:
@@ -300,8 +431,10 @@ def anonymous_enum(target: str, outdir: Path, domain: str | None,
 
 
 def credential_enum(target: str, domain: str, username: str, password: str,
-                    outdir: Path, users: set[str], ldap_scheme: str = "ldap") -> None:
+                    outdir: Path, users: set[str], ldap_scheme: str = "ldap",
+                    download_all_shares: bool = False) -> list[Path]:
     bind_user = username if "@" in username or "\\" in username else f"{username}@{domain}"
+    share_dirs: list[Path] = []
     with tempfile.TemporaryDirectory(prefix="necrotree-auth-") as temp:
         auth = Path(temp) / "samba.auth"
         auth.write_text(f"username = {username}\npassword = {password}\ndomain = {domain}\n", encoding="utf-8")
@@ -311,7 +444,7 @@ def credential_enum(target: str, domain: str, username: str, password: str,
         pwfile.chmod(0o600)
         users.update(ldap_inventory(target, domain, outdir, "auth",
                                     ["-x", "-D", bind_user, "-y", str(pwfile)], ldap_scheme))
-        run_capture("smb-auth-shares", ["smbclient", "-A", str(auth), "-L", f"//{target}"], outdir, 90)
+        _, shares_text = run_capture("smb-auth-shares", ["smbclient", "-A", str(auth), "-L", f"//{target}"], outdir, 90)
         run_capture("rpc-auth-domain-enum", ["rpcclient", "-A", str(auth), target, "-c",
             "querydominfo;getdompwinfo;enumdomusers;enumdomgroups"], outdir, 120)
 
@@ -325,11 +458,26 @@ def credential_enum(target: str, domain: str, username: str, password: str,
             ["-all", "-dc-ip", target,
              f"{domain}/{username}:__NECROTREE_SECRET__@{target}"], password, outdir)
 
-    run_capture("smbmap-auth-recursive", ["smbmap", "-H", target, "-u", username, "-d", domain,
-        "--prompt", "--no-color", "--no-update", "-r"], outdir, 300)
-    print("    Eslatma: SMBMap parolni terminalda alohida so‘raydi; run fayllarida saqlamaydi.")
+        _, smbmap_text = run_capture("smbmap-auth-recursive", ["smbmap", "-H", target, "-u", username, "-d", domain,
+            "--prompt", "--no-color", "--no-update", "-r"], outdir, 300)
+        print("    SMBMap share/yo‘l ruxsatlari ko‘rsatildi; parol terminalda alohida so‘raldi.")
+        write_text(outdir / "smb-share-permissions.txt", smbmap_text)
+        if shutil.which("nxc"):
+            run_module_secret_cli("netexec-smb-shares", "nxc",
+                ["smb", target, "-u", username, "-d", domain, "-p", "__NECROTREE_SECRET__", "--shares"],
+                password, outdir)
+        else:
+            write_text(outdir / "netexec-status.txt",
+                "NetExec (nxc) topilmadi; authenticated share/yo‘l ruxsatlari smbmap -r bilan tekshirildi.\n")
+        shares = readable_smb_shares(smbmap_text, smb_disk_shares(shares_text))
+        share_dirs = download_smb_shares(target, username, domain, auth,
+            shares, outdir, download_all_shares)
+    if share_dirs:
+        count = scan_share_artifacts(share_dirs, outdir)
+        print(f"[+] Share ichida qiziqarli artifact/credential marker: {count}; qiymatlar ko‘rsatilmagan.")
     userfile = outdir / "users.txt"
     write_text(userfile, "\n".join(sorted(users, key=str.casefold)) + ("\n" if users else ""))
+    return share_dirs
 
 
 def asrep_audit(target: str, domain: str, users: Iterable[str], outdir: Path) -> Path | None:
@@ -535,6 +683,7 @@ def ensure_local_bloodhound(base_url: str) -> bool:
 
 def command_doctor(_: argparse.Namespace) -> int:
     commands = ["nmap", "ldapsearch", "smbclient", "rpcclient", "enum4linux-ng", "smbmap",
+                "nxc", "netexec", "crackmapexec", "cme",
                 "rpcdump.py", "GetADUsers.py", "bloodhound-python", "GetNPUsers.py",
                 "GetUserSPNs.py", "evil-winrm", "certipy", "kerbrute"]
     print("NecroTree dependency check (optional tools may be absent):")
@@ -548,17 +697,22 @@ def command_doctor(_: argparse.Namespace) -> int:
 def command_run(ns: argparse.Namespace) -> int:
     target = validate_target(ns.target)
     confirm_scope(target)
-    outdir = make_run(target)
+    run_label = ns.name or input("Natija subfolder nomi (faqat runs/ ichida): ").strip()
+    if not run_label:
+        run_label = target
+    outdir = make_run(target, run_label)
     print(f"\nNecroTree natija papkasi: {outdir}")
-    found_ports = tcp_scan(target, outdir, ns.udp)
+    found_ports = tcp_scan(target, outdir, ns.udp, ns.all_ports)
     print(f"\n[+] Ochilgan TCP portlar: {', '.join(map(str, found_ports)) or 'topilmadi / scan muvaffaqiyatsiz'}")
     service_enum(target, ns.domain, found_ports, outdir)
     ldap_scheme = "ldaps" if 636 in found_ports and 389 not in found_ports else "ldap"
     users = set(anonymous_enum(target, outdir, ns.domain, ldap_scheme))
     archive: Path | None = None
+    share_dirs: list[Path] = []
     if ns.username:
         password = getpass.getpass("AD hisob paroli (bu faylga saqlanmaydi): ")
-        credential_enum(target, ns.domain, ns.username, password, outdir, users, ldap_scheme)
+        share_dirs = credential_enum(target, ns.domain, ns.username, password, outdir, users,
+                                     ldap_scheme, ns.download_shares)
         users = kerberos_user_enum(target, ns.domain, users, outdir)
         if ns.roast:
             asrep_audit(target, ns.domain, users, outdir)
@@ -577,7 +731,8 @@ def command_run(ns: argparse.Namespace) -> int:
     summary = ["# NecroTree run", "", f"- Target: `{target}`", f"- Domain: `{ns.domain or 'unknown'}`",
         f"- Time (UTC): `{datetime.now(timezone.utc).isoformat(timespec='seconds')}`",
         f"- Open TCP: `{', '.join(map(str, found_ports)) or 'none/scan failed'}`",
-        f"- Usernames collected: `{len(users)}`", "- Passwords: not recorded", "",
+        f"- Usernames collected: `{len(users)}`", f"- Downloaded SMB shares: `{len(share_dirs)}`",
+        f"- Passwords: not recorded", "",
         "## Files", *[f"- `{p.name}`" for p in sorted(outdir.iterdir()) if p.is_file()], ""]
     write_text(outdir / "SUMMARY.md", "\n".join(summary))
     secure_tree(outdir)
@@ -627,7 +782,11 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("-d", "--domain", required=True, help="AD DNS domeni, masalan red1.local")
     run.add_argument("--dc-host", help="DC FQDN; BloodHound DNS discovery uchun ixtiyoriy")
     run.add_argument("-u", "--username", help="credentialed enum/roast/collector uchun user")
+    run.add_argument("--name", help="natija subfolder nomi; berilmasa dastur so‘raydi")
     run.add_argument("--udp", action="store_true", help="AD UDP xizmatlari uchun qo‘shimcha scan")
+    run.add_argument("--all-ports", action="store_true", help="Nmap bilan TCP 1–65535 portlarni to‘liq scan qilish")
+    run.add_argument("--download-shares", action="store_true",
+                     help="maxsus bo‘lmagan, foydalanuvchi o‘qiy oladigan SMB share’larni runs ichiga yig‘ish")
     run.add_argument("--no-roast", dest="roast", action="store_false", help="AS-REP/Kerberoast auditini o‘tkazib yuborish")
     run.add_argument("--no-bloodhound", dest="bloodhound", action="store_false", help="BloodHound.py collection’ni o‘tkazib yuborish")
     run.add_argument("--upload-url", help="ZIP’ni BloodHound CE’ga yuborish; localhost CE bo‘lsa avval bloodhound-cli up qilinadi")
